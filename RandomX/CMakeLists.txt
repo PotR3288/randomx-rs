@@ -79,6 +79,7 @@ endif()
 
 include(CheckCXXCompilerFlag)
 include(CheckCCompilerFlag)
+include(CheckCXXSourceCompiles)
 
 function(add_flag flag)
   string(REPLACE "-" "_" supported_cxx ${flag}_cxx)
@@ -138,6 +139,39 @@ if ((CMAKE_SIZEOF_VOID_P EQUAL 8) AND (ARCH_ID STREQUAL "x86_64" OR ARCH_ID STRE
         set_source_files_properties(src/argon2_avx2.c COMPILE_FLAGS -mavx2)
       endif()
     endif()
+  endif()
+endif()
+
+# AVX-512/VAES variant of hashAndFillAes1Rx4 (AMD Zen5, runtime-gated).
+# The file is compiled with AVX-512/VAES codegen FOR THAT FILE ONLY — the
+# rest of the tree never gains 512-bit codegen. /fp:fast is FORBIDDEN on
+# this file (RandomX programs MXCSR); it is never set here.
+option(RANDOMX_VAES512 "Build the AVX-512/VAES hashAndFillAes1Rx4 variant (runtime-gated to AMD Zen5, family 0x1A)" ON)
+if(RANDOMX_VAES512 AND (CMAKE_SIZEOF_VOID_P EQUAL 8) AND (ARCH_ID STREQUAL "x86_64" OR ARCH_ID STREQUAL "x86-64" OR ARCH_ID STREQUAL "amd64"))
+  set(RANDOMX_VAES512_PROBE_SOURCE "
+#include <immintrin.h>
+int main() {
+  __m512i x = _mm512_set1_epi8(0);
+  __m512i y = _mm512_aesenc_epi128(x, x);
+  return _mm_cvtsi128_si32(_mm512_castsi512_si128(y)) & 0;
+}")
+  if(MSVC)
+    set(RANDOMX_VAES512_FILE_FLAGS "/arch:AVX512")
+  else()
+    set(RANDOMX_VAES512_FILE_FLAGS "-O3 -mavx512f -mvaes")
+  endif()
+  set(CMAKE_REQUIRED_FLAGS "${RANDOMX_VAES512_FILE_FLAGS}")
+  check_cxx_source_compiles("${RANDOMX_VAES512_PROBE_SOURCE}" RANDOMX_VAES512_COMPILER_OK)
+  unset(CMAKE_REQUIRED_FLAGS)
+  if(RANDOMX_VAES512_COMPILER_OK)
+    message(STATUS "Enabling AVX-512/VAES hashAndFillAes1Rx4 variant (Zen5 runtime gate)")
+    list(APPEND randomx_sources src/aes_hash_vaes512_z5.cpp)
+    set_source_files_properties(src/aes_hash_vaes512_z5.cpp COMPILE_FLAGS "${RANDOMX_VAES512_FILE_FLAGS}")
+    # Enables the dispatch hook in aes_hash.cpp and the vector leg of the
+    # equivalence test. Without this define the hook is compiled out entirely.
+    add_definitions(-DRANDOMX_VAES512)
+  else()
+    message(STATUS "Compiler lacks AVX-512/VAES support; hashAndFillAes1Rx4 stays scalar-only")
   endif()
 endif()
 

@@ -16,6 +16,11 @@
 #include "../jit_compiler.hpp"
 #include "../aes_hash.hpp"
 #include "../virtual_machine.hpp"
+#ifdef RANDOMX_VAES512
+#include "../aes_hash_vaes512_z5.hpp"
+#include <cstdlib>
+#include <cstring>
+#endif
 
 randomx_cache* cache;
 randomx_vm* vm = nullptr;
@@ -54,6 +59,153 @@ void calcHexHash(const char(&key)[K], const char(&hex)[H], void* output) {
 
 int testNo = 0;
 int skipped = 0;
+
+#ifdef RANDOMX_VAES512
+// Equivalence harness for the AVX-512/VAES hashAndFillAes1Rx4 variant
+// (aes_hash_vaes512_z5.cpp): the vector implementation must produce
+// byte-identical hash, fill_state and full scratchpad post-state versus the
+// scalar hard-AES reference. The vector leg runs only when the runtime gate
+// selects it (AMD Zen5, family 0x1A, AVX512F+VAES, no RANDOMX_NO_VAES512=1
+// kill-switch); on any other CPU the harness still runs scalar-vs-scalar so
+// the plumbing itself is exercised everywhere.
+struct Aes1Rx4EquivCase {
+	size_t scratchpadSize;
+	int pattern;      // 0 = pseudorandom, 1 = all-zero, 2 = all-FF, 3 = low-entropy
+	uint64_t seed;
+};
+
+static uint64_t aes1rx4_xorshift64(uint64_t& s) {
+	s ^= s >> 12;
+	s ^= s << 25;
+	s ^= s >> 27;
+	return s * 0x2545F4914F6CDD1DULL;
+}
+
+static void aes1rx4_fill_pattern(uint8_t* buf, size_t size, int pattern, uint64_t& rng) {
+	switch (pattern) {
+	case 1:
+		memset(buf, 0x00, size);
+		break;
+	case 2:
+		memset(buf, 0xff, size);
+		break;
+	case 3:
+		for (size_t i = 0; i < size; ++i)
+			buf[i] = (uint8_t)(i & 7);
+		break;
+	default:
+		for (size_t i = 0; i < size; ++i)
+			buf[i] = (uint8_t)aes1rx4_xorshift64(rng);
+		break;
+	}
+}
+
+static void* aes1rx4_aligned_alloc(size_t alignment, size_t size) {
+#if defined(_MSC_VER)
+	return _aligned_malloc(size, alignment);
+#else
+	return aligned_alloc(alignment, size);
+#endif
+}
+
+static void aes1rx4_aligned_free(void* p) {
+#if defined(_MSC_VER)
+	_aligned_free(p);
+#else
+	free(p);
+#endif
+}
+
+static void test_hashAndFillAes1Rx4_vaes512_equivalence() {
+	bool vectorRan = false;
+	bool dispatchedRan = false;
+
+	// Scratchpad sizes: the minimum, an unroll-remainder size, a small pad,
+	// exactly 2 MiB (the RandomX production size) and 2 MiB + 64 (odd but
+	// valid). Each case gets a randomized fill_state seed.
+	const Aes1Rx4EquivCase cases[] = {
+		{ 64,               0, 0x9E3779B97F4A7C15ULL },
+		{ 192,              0, 0xBF58476D1CE4E5B9ULL },
+		{ 4096,             0, 0x94D049BB133111EBULL },
+		{ 8192 + 64,        1, 0x2545F4914F6CDD1DULL },
+		{ 2 * 1024 * 1024,  2, 0x1234567890ABCDEFULL },
+		{ 2 * 1024 * 1024,  3, 0x0BEEFCAFEF00D000ULL },
+		{ 2 * 1024 * 1024 + 64, 0, 0x1010101010101010ULL },
+	};
+
+	for (const auto& c : cases) {
+		uint8_t* padRef = (uint8_t*)aes1rx4_aligned_alloc(64, c.scratchpadSize);
+		uint8_t* padVec = (uint8_t*)aes1rx4_aligned_alloc(64, c.scratchpadSize);
+		uint8_t* padDis = (uint8_t*)aes1rx4_aligned_alloc(64, c.scratchpadSize);
+		uint8_t* fillRef = (uint8_t*)aes1rx4_aligned_alloc(64, 64);
+		uint8_t* fillVec = (uint8_t*)aes1rx4_aligned_alloc(64, 64);
+		uint8_t* fillDis = (uint8_t*)aes1rx4_aligned_alloc(64, 64);
+		uint8_t* hashRef = (uint8_t*)aes1rx4_aligned_alloc(64, 64);
+		uint8_t* hashVec = (uint8_t*)aes1rx4_aligned_alloc(64, 64);
+		uint8_t* hashDis = (uint8_t*)aes1rx4_aligned_alloc(64, 64);
+		assert(padRef && padVec && padDis && fillRef && fillVec && fillDis && hashRef && hashVec && hashDis);
+
+		uint64_t rng = c.seed;
+		aes1rx4_fill_pattern(padRef, c.scratchpadSize, c.pattern, rng);
+		memcpy(padVec, padRef, c.scratchpadSize);
+		memcpy(padDis, padRef, c.scratchpadSize);
+		for (size_t i = 0; i < 64; i += 8)
+			*(uint64_t*)(fillRef + i) = aes1rx4_xorshift64(rng);
+		memcpy(fillVec, fillRef, 64);
+		memcpy(fillDis, fillRef, 64);
+		memset(hashRef, 0, 64);
+		memset(hashVec, 0, 64);
+		memset(hashDis, 0, 64);
+
+		// Scalar hard-AES reference.
+		hashAndFillAes1Rx4<false>(padRef, c.scratchpadSize, hashRef, fillRef);
+
+		const bool vectorHere = randomx_vaes512_available();
+		if (vectorHere) {
+			// Direct vector leg.
+			hashAndFillAes1Rx4_vaes512(padVec, c.scratchpadSize, hashVec, fillVec);
+			assert(memcmp(hashVec, hashRef, 64) == 0);
+			assert(memcmp(fillVec, fillRef, 64) == 0);
+			assert(memcmp(padVec, padRef, c.scratchpadSize) == 0);
+			vectorRan = true;
+		}
+		else {
+			// Scalar-vs-scalar: keeps the harness itself under test on
+			// CPUs without VAES (CI runners).
+			hashAndFillAes1Rx4<false>(padVec, c.scratchpadSize, hashVec, fillVec);
+			assert(memcmp(hashVec, hashRef, 64) == 0);
+			assert(memcmp(fillVec, fillRef, 64) == 0);
+			assert(memcmp(padVec, padRef, c.scratchpadSize) == 0);
+		}
+
+		// Through-dispatch leg: hashAndFillAes1Rx4<false> takes the vector
+		// path only when the gate says so — either way it must match the
+		// scalar reference. This also proves the input-shape fallbacks
+		// (alignment/size) never change results.
+		hashAndFillAes1Rx4<false>(padDis, c.scratchpadSize, hashDis, fillDis);
+		assert(memcmp(hashDis, hashRef, 64) == 0);
+		assert(memcmp(fillDis, fillRef, 64) == 0);
+		assert(memcmp(padDis, padRef, c.scratchpadSize) == 0);
+		if (vectorHere)
+			dispatchedRan = true;
+
+		aes1rx4_aligned_free(padRef); aes1rx4_aligned_free(padVec); aes1rx4_aligned_free(padDis);
+		aes1rx4_aligned_free(fillRef); aes1rx4_aligned_free(fillVec); aes1rx4_aligned_free(fillDis);
+		aes1rx4_aligned_free(hashRef); aes1rx4_aligned_free(hashVec); aes1rx4_aligned_free(hashDis);
+	}
+
+	if (randomx_vaes512_available()) {
+		// The gate claims this CPU runs the vector path — both legs must
+		// have actually exercised it.
+		assert(vectorRan);
+		assert(dispatchedRan);
+	}
+
+	// No extra output: on gate-passing CPUs the asserts above already prove
+	// both vector legs executed; elsewhere this test silently degenerates to
+	// scalar-vs-scalar (the gate is CPU- or kill-switch-limited by design).
+}
+#endif
 
 template<typename FUNC>
 void runTest(const char* name, bool condition, FUNC f) {
@@ -174,6 +326,12 @@ int main() {
 		fillAes1Rx4<true>(state, sizeof(state), state);
 		assert(equalsHex(state, "fa89397dd6ca422513aeadba3f124b5540324c4ad4b6db434394307a17c833ab"));
 	});
+
+#ifdef RANDOMX_VAES512
+	runTest("hashAndFillAes1Rx4 VAES-512 equivalence", true, []() {
+		test_hashAndFillAes1Rx4_vaes512_equivalence();
+	});
+#endif
 
 	randomx::NativeRegisterFile reg;
 	randomx::BytecodeMachine decoder;

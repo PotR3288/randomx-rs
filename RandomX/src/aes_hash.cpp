@@ -35,6 +35,11 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "aes_hash_rv64_vector.hpp"
 #endif
 
+#if defined(RANDOMX_VAES512) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__riscv)
+#include "aes_hash_vaes512_z5.hpp"
+#include <cstdint>
+#endif
+
 //NOTE: The functions below were tuned for maximum performance
 //and are not cryptographically secure outside of the scope of RandomX.
 //It's not recommended to use them as general hash functions and PRNGs.
@@ -287,6 +292,19 @@ template void fillAes4Rx4<false>(void *state, size_t outputSize, void *buffer);
 
 template<bool softAes>
 void hashAndFillAes1Rx4(void *scratchpad, size_t scratchpadSize, void *hash, void* fill_state) {
+#if defined(RANDOMX_VAES512) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__riscv)
+	// AVX-512/VAES variant (Zen5, family 0x1A runtime-gated; see
+	// aes_hash_vaes512_z5.cpp). The CPU capability decision is cached in
+	// randomx_vaes512_available(); only the cheap input-shape checks
+	// (alignment, size) run per call. softAes instantiations never take
+	// this path — the branch folds away when softAes == true.
+	if (!softAes && randomx_vaes512_available()
+		&& scratchpadSize % 64 == 0
+		&& ((((uintptr_t)scratchpad) | ((uintptr_t)hash) | ((uintptr_t)fill_state)) & 63) == 0) {
+		hashAndFillAes1Rx4_vaes512(scratchpad, scratchpadSize, hash, fill_state);
+		return;
+	}
+#endif
 #ifdef __riscv
 	if (!softAes) {
 		hashAndFillAes1Rx4_zvkned(scratchpad, scratchpadSize, hash, fill_state);

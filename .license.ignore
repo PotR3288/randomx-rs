@@ -6,6 +6,8 @@
 ./RandomX/src/aes_hash_rv64_vector.hpp
 ./RandomX/src/aes_hash_rv64_zvkned.cpp
 ./RandomX/src/aes_hash_rv64_zvkned.hpp
+./RandomX/src/aes_hash_vaes512_z5.cpp
+./RandomX/src/aes_hash_vaes512_z5.hpp
 ./RandomX/src/allocator.cpp
 ./RandomX/src/allocator.hpp
 ./RandomX/src/argon2_avx2.c
