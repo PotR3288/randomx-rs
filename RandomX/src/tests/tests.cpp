@@ -3,6 +3,9 @@
 #endif
 
 #include <cassert>
+#if defined(_WIN32) && !defined(_MSC_VER)
+#include <malloc.h>
+#endif
 #include <iomanip>
 #include "utility.hpp"
 #include "../bytecode_machine.hpp"
@@ -101,7 +104,7 @@ static void aes1rx4_fill_pattern(uint8_t* buf, size_t size, int pattern, uint64_
 }
 
 static void* aes1rx4_aligned_alloc(size_t alignment, size_t size) {
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) || defined(_WIN32)
 	return _aligned_malloc(size, alignment);
 #else
 	return aligned_alloc(alignment, size);
@@ -109,7 +112,7 @@ static void* aes1rx4_aligned_alloc(size_t alignment, size_t size) {
 }
 
 static void aes1rx4_aligned_free(void* p) {
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) || defined(_WIN32)
 	_aligned_free(p);
 #else
 	free(p);
