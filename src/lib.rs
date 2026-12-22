@@ -143,6 +143,15 @@ impl Drop for RandomXCacheInner {
     }
 }
 
+// The cache is read-only after initialization — `randomx_init_cache` is the
+// only writer and runs before the cache is shared; hashing reads from it (light
+// mode) and dataset construction reads from it, never writes. Same contract as
+// the dataset above, so the same markers apply. Without these, a cache cannot
+// be shared by the thread that builds it and the VMs that hash against it,
+// which is the whole shape of light mode.
+unsafe impl Send for RandomXCacheInner {}
+unsafe impl Sync for RandomXCacheInner {}
+
 #[derive(Debug, Clone)]
 /// The Cache is used for light verification and Dataset construction.
 pub struct RandomXCache {
